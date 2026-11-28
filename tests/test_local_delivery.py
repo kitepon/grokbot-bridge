@@ -130,6 +130,31 @@ class LocalDeliveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.status(session_id)["state"], "closed")
         self.assertEqual(store.status(session_id)["after_seq"], 4)
 
+    async def test_idle_watch_widens_its_poll_interval_up_to_the_cap(self):
+        store = local.LocalStore(Path(self.temp.name))
+        session_id = str(uuid.uuid4())
+        store.add(session_id, str(uuid.uuid4()), Path(self.temp.name), "ラピ")
+        fake = FakeHTTP()
+        calls = []
+
+        async def idle(url, params, headers=None):
+            calls.append(1)
+            status = "hungup" if len(calls) > 200 else "open"
+            return httpx.Response(200, json={"ok": True, "status": status, "messages": []},
+                                  request=httpx.Request("GET", url))
+        fake.get = idle
+        delays = []
+
+        async def record(seconds):
+            delays.append(seconds)
+        with patch.object(local.httpx, "AsyncClient", return_value=fake), \
+             patch.object(local.asyncio, "sleep", record), \
+             patch.object(local, "_POLL_SECONDS", 2.0):
+            await local.Watchers(store).watch(session_id)
+        self.assertEqual(delays[0], 2.0)
+        self.assertEqual(delays[14], 4.0)
+        self.assertEqual(max(delays), 2.0 * local._POLL_BACKOFF_MAX)
+
     async def test_watcher_reads_rotated_token_on_the_next_poll(self):
         store = local.LocalStore(Path(self.temp.name))
         session_id = str(uuid.uuid4())
