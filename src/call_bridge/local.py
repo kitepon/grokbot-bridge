@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import sqlite3
 import subprocess
 import sys
@@ -718,7 +719,8 @@ class Watchers:
         def pause() -> float:
             nonlocal quiet
             quiet += 1
-            return _POLL_SECONDS * min(_POLL_BACKOFF_MAX, 1 + quiet // _POLL_BACKOFF_STEP)
+            # 揺らぎ: 受け取り係の起動で全部の見張りが同時に動き出し、拍が揃ったまま一斉に当たる（110本の同時 poll で 403/502/503）。
+            return _POLL_SECONDS * min(_POLL_BACKOFF_MAX, 1 + quiet // _POLL_BACKOFF_STEP) * random.uniform(1.0, 1.5)
         async with httpx.AsyncClient(timeout=10) as client:
             while True:
                 # 結び付けは、同じ会話に付いたほかの通話の見張りが付け替える事がある。毎回読み直す。
