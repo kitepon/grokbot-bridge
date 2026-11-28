@@ -152,7 +152,7 @@ class LocalDeliveryTest(unittest.IsolatedAsyncioTestCase):
              patch.object(local, "_POLL_SECONDS", 2.0):
             await local.Watchers(store).watch(session_id)
         self.assertEqual(delays[0], 2.0)
-        self.assertEqual(delays[14], 4.0)
+        self.assertEqual(delays[4], 4.0)
         self.assertEqual(max(delays), 2.0 * local._POLL_BACKOFF_MAX)
 
     async def test_watcher_reads_rotated_token_on_the_next_poll(self):

@@ -38,7 +38,7 @@ _POLL_SECONDS = 2.0
 # 見張りは通話ごとに1本あり、端末に100本ほど残ると、すべてが2秒ごとに認証モジュールへ当たる（2026-11-28 22:30 JST）。
 _POLL_BACKOFF_MAX = 8
 # 倍数を1段上げるまでの、返信が無い（または失敗した）見回りの回数。
-_POLL_BACKOFF_STEP = 15
+_POLL_BACKOFF_STEP = 5
 # Consecutive polls without a readable token before the watcher gives up
 # (about 30 seconds, enough to delete and recreate auth.json by hand).
 _TOKEN_READ_ATTEMPTS = 15
