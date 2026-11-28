@@ -34,6 +34,11 @@ from .codex_delivery import (CodexRPC, DeliveryError, codex_home, conversation_m
 log = logging.getLogger("call_bridge.local")
 _DELIVERY_NAMESPACE = uuid.UUID("ddf85db7-8d27-4c57-8ba5-9ad498cd64c9")
 _POLL_SECONDS = 2.0
+# 返信が来ない通話、または失敗が続く通話は、取りに行く間隔を最大この倍数まで延ばす。返信が来た時に2秒へ戻る。
+# 見張りは通話ごとに1本あり、端末に100本ほど残ると、すべてが2秒ごとに認証モジュールへ当たる（2026-11-28 22:30 JST）。
+_POLL_BACKOFF_MAX = 8
+# 倍数を1段上げるまでの、返信が無い（または失敗した）見回りの回数。
+_POLL_BACKOFF_STEP = 15
 # Consecutive polls without a readable token before the watcher gives up
 # (about 30 seconds, enough to delete and recreate auth.json by hand).
 _TOKEN_READ_ATTEMPTS = 15
@@ -708,6 +713,12 @@ class Watchers:
     async def _watch_claimed(self, session_id: str) -> None:
         token_failures = 0
         unauthorized = False
+        quiet = 0
+
+        def pause() -> float:
+            nonlocal quiet
+            quiet += 1
+            return _POLL_SECONDS * min(_POLL_BACKOFF_MAX, 1 + quiet // _POLL_BACKOFF_STEP)
         async with httpx.AsyncClient(timeout=10) as client:
             while True:
                 # 結び付けは、同じ会話に付いたほかの通話の見張りが付け替える事がある。毎回読み直す。
@@ -775,18 +786,20 @@ class Watchers:
                         return
                     self.store.transport_error(session_id, f"BRIDGE_POLL_HTTP_{exc.response.status_code}")
                     log.warning("reply watch server error for %s: %s", session_id, exc)
-                    await asyncio.sleep(_POLL_SECONDS)
+                    await asyncio.sleep(pause())
                     continue
                 except httpx.RequestError as exc:
                     self.store.transport_error(session_id, "BRIDGE_POLL_TRANSPORT")
                     log.warning("reply watch transport error for %s: type=%s elapsed=%.3f",
                                 session_id, type(exc).__name__, time.monotonic() - started)
-                    await asyncio.sleep(_POLL_SECONDS)
+                    await asyncio.sleep(pause())
                     continue
                 except (DeliveryError, json.JSONDecodeError) as exc:
                     self.store.stop(session_id, "failed", str(exc))
                     return
                 messages = value["messages"]
+                if messages:
+                    quiet = 0
                 for message in messages:
                     if (not isinstance(message, dict) or not isinstance(message.get("seq"), int)
                             or message["seq"] <= subscription["after_seq"] or not isinstance(message.get("message"), str)):
@@ -819,7 +832,7 @@ class Watchers:
                             except DeliveryError as exc:
                                 log.warning("channel for %s was not closed: %s", session_id, exc)
                         return
-                await asyncio.sleep(_POLL_SECONDS)
+                await asyncio.sleep(pause())
 
     async def _recover_emitted(self, subscription: dict[str, Any], report: "_Reporter") -> bool:
         session_id = subscription["session_id"]
