@@ -8,6 +8,7 @@ Each change updates its contract before implementation.
 | Bridge operator -> BellTeam connection settings | [Public connection handoff](connection-handoff.md) |
 | Terminal-side token resolution and 401 handling | [Client token](client-token.md) |
 | Retry after a certain terminal delivery failure | [Held reply](held-reply.md) |
+| Standard MCP OAuth 2.1 beside static Bearer (Gemini) | [MCP OAuth](mcp-oauth.md) |
 
 The connection handoff contract includes the unchanged authentication,
 public server and BellTeam UNIX caller connections in its scope. It adds

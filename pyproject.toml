@@ -9,6 +9,7 @@ authors = [{ name = "kitepon.dev" }]
 dependencies = [
     "certifi>=2026.10.19",
     "mcp>=1.14,<2",
+    "pyjwt[crypto]>=2.10",
     "python-dotenv>=1.0",
     "psutil>=7.2,<9",
 ]
