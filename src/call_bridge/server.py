@@ -25,6 +25,7 @@ from starlette.responses import JSONResponse, Response
 from .auth import UNAUTHENTICATED, AuthError, Authenticator, OPEN, Principal, check_open, is_participant, is_party
 from .db import CallStore
 from .deliver import dispatch_send
+from .oauth import OAuth
 from .directory import (
     DIRECTORY_HOP_HEADER,
     member_display_name,
@@ -92,6 +93,7 @@ except AuthError as _e:
     raise SystemExit(f"call-bridge: {_e}") from None
 
 store = CallStore(DB_PATH)
+OAUTH = OAuth.from_env()  # None unless CALL_BRIDGE_OAUTH_ISSUER is set; static Bearer is untouched either way
 
 
 @asynccontextmanager
@@ -701,6 +703,34 @@ async def rest_directory_push(request: Request) -> Response:
     return JSONResponse(result)
 
 
+if OAUTH is not None:
+    @mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])
+    async def oauth_resource(_request: Request) -> Response:
+        return OAUTH.protected_resource()
+
+    @mcp.custom_route("/.well-known/oauth-protected-resource/mcp", methods=["GET"])
+    async def oauth_resource_mcp(_request: Request) -> Response:
+        return OAUTH.protected_resource()
+
+    @mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
+    async def oauth_server(_request: Request) -> Response:
+        return OAUTH.authorization_server()
+
+    @mcp.custom_route("/register", methods=["POST"])
+    async def oauth_register(request: Request) -> Response:
+        return await OAUTH.register(request)
+
+    @mcp.custom_route("/authorize", methods=["GET", "POST"])
+    async def oauth_authorize(request: Request) -> Response:
+        if request.method == "POST":
+            return await OAUTH.authorize_post(request)
+        return await asyncio.to_thread(OAUTH.authorize_get, request)
+
+    @mcp.custom_route("/token", methods=["POST"])
+    async def oauth_token(request: Request) -> Response:
+        return await OAUTH.token(request)
+
+
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     """Authenticate every path except /health and record the caller.
 
@@ -712,6 +742,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if path == "/health" or path.rstrip("/") == "/health":
             return await call_next(request)
+        if OAUTH is not None and OAUTH.is_oauth_path(path):
+            return await call_next(request)
         try:
             principal = AUTH.authenticate(request.headers)
         except AuthError as e:
@@ -720,11 +752,14 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
                 {"ok": False, "error": "forbidden", "detail": "caller id header is not allowed for this token"},
                 status_code=403,
             )
+        auth_header = request.headers.get("authorization", "")
+        if principal is None and OAUTH is not None and auth_header.startswith("Bearer "):
+            principal = await asyncio.to_thread(OAUTH.principal, auth_header[len("Bearer "):])
         if principal is None:
             return JSONResponse(
                 {"ok": False, "error": "unauthorized"},
                 status_code=401,
-                headers={"WWW-Authenticate": "Bearer"},
+                headers={"WWW-Authenticate": OAUTH.www_authenticate() if OAUTH is not None else "Bearer"},
             )
         request.state.principal = principal
         response = await call_next(request)
