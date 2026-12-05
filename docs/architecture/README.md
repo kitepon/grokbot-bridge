@@ -23,3 +23,19 @@ With `wait_sec=0` it behaves as a single mark-delivered poll. With `wait_sec>0` 
 it peeks (no delivered mark) about once a second until a message arrives, the session is no longer `ringing`/`open`
 (hangup/ended), or the deadline passes. It then does one normal mark-delivered poll and returns it (`messages: []` on timeout).
 Errors (`forbidden`, `not_found`, `rejected`) return immediately. `db.poll_messages` semantics are unchanged.
+
+## Tool annotations
+
+`server.py` sets MCP `ToolAnnotations` on its 9 tools so clients can skip approval on reads.
+Only these three hints are set; `title` and `openWorldHint` stay unset. Pinned by `tests/test_tool_annotations.py`.
+
+| Tool | readOnlyHint | destructiveHint | idempotentHint |
+| --- | --- | --- | --- |
+| call_directory, call_list, call_info, call_history | true | false | true |
+| call_poll | true | false | true |
+| call_open, call_send, call_receipt | false | false | false |
+| call_hangup | false | false | true |
+
+`call_poll` is marked read-only: its only writes are the caller's own read marks
+(`delivered_to_*`, the local side's `local_seen_at`, and `ringing`→`open` on the member's first read).
+The local gateway (`local.py`, `grokbot-bridge-local`) serves its own separate tool list and is not annotated here.
