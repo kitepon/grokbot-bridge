@@ -15,3 +15,11 @@ public server and BellTeam UNIX caller connections in its scope. It adds
 an operator CLI only; server/local/courier delivery ownership is unchanged.
 The broader function-map refactor remains an unpublished separate branch;
 its diagrams do not describe this published implementation.
+
+## call_poll long-poll contract
+
+`call_poll(session_id, party, after_seq=0, wait_sec=0)` is an async MCP tool. `wait_sec` is clamped to 0..25.
+With `wait_sec=0` it behaves as a single mark-delivered poll. With `wait_sec>0` and no messages after `after_seq`,
+it peeks (no delivered mark) about once a second until a message arrives, the session is no longer `ringing`/`open`
+(hangup/ended), or the deadline passes. It then does one normal mark-delivered poll and returns it (`messages: []` on timeout).
+Errors (`forbidden`, `not_found`, `rejected`) return immediately. `db.poll_messages` semantics are unchanged.
