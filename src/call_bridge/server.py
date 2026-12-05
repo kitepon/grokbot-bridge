@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ToolAnnotations
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -124,6 +125,10 @@ mcp = FastMCP(
 # ---------- MCP tools ----------
 
 
+_READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+_WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+
+
 def _principal(ctx: Context | None) -> Principal:
     """The authenticated caller of this MCP request.
 
@@ -175,7 +180,8 @@ def _session_view(sess: dict[str, Any], wake: dict[str, str]) -> dict[str, Any]:
         "BellTeamのBotが発信する時は local_system=bellteam と自身の Bot ID を local_id に指定する。"
         "local_system を省くと、所属に結び付いた接続ではその所属、それ以外は local になる。"
         "call_open だけでは相手を起こさない。最初の call_send で、選んだ相手へ直接届く。session_id を返す。"
-    )
+    ),
+    annotations=_WRITE,
 )
 def call_open(
     local_id: str,
@@ -233,7 +239,8 @@ def _open(
         "GrokBot宛ての delivery.status は、箱の配達役が受け取る前は queued。sendPrompt の結果は call_info の grokbot_delivery に出る。"
         "BellTeam宛ての delivery.status は delivered、error、unknown。unknown は履歴へ保存し、自動では再送しない。"
         "確定した配送失敗時は local の本文を保存しない。member の返信は保存し、BellTeam発信者へは直接届ける。"
-    )
+    ),
+    annotations=_WRITE,
 )
 def call_send(session_id: str, from_party: Party, message: str,
               reply_required: bool = True, sender_name: str | None = None,
@@ -283,7 +290,9 @@ def _clamp_wait(wait_sec: int) -> int:
         "自分宛の新着メッセージを取得。party は 'local' または 'member'。"
         "after_seq 以降の相手からのメッセージを返す（既定で delivered マーク）。"
         "wait_sec（0〜25、既定0）を付けると、新着・通話終了・時間切れのどれかまで待ってから返す（時間切れは messages=[]）。"
-    )
+    ),
+    # Read-only for clients: it writes only the caller's own read marks (delivered flag, local_seen_at, ringing->open).
+    annotations=_READ,
 )
 async def call_poll(
     session_id: str,
@@ -318,7 +327,7 @@ def _poll(principal: Principal, session_id: str, party: str, after_seq: int,
         return {"error": "rejected", "detail": str(e)}
 
 
-@mcp.tool(description="アクティブ（またはフィルタした）セッション一覧。")
+@mcp.tool(description="アクティブ（またはフィルタした）セッション一覧。", annotations=_READ)
 def call_list(
     party: str | None = None,
     local_id: str | None = None,
@@ -334,7 +343,10 @@ def call_list(
     return {"sessions": sessions, "count": len(sessions)}
 
 
-@mcp.tool(description="通話終了。by_party は 'local' / 'member' / 'ops'。")
+@mcp.tool(
+    description="通話終了。by_party は 'local' / 'member' / 'ops'。",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True),
+)
 def call_hangup(
     session_id: str,
     by_party: HangupParty,
@@ -364,7 +376,7 @@ def call_hangup(
         return {"error": "rejected", "detail": str(e)}
 
 
-@mcp.tool(description="セッション詳細（メタデータ＋メッセージ数）。")
+@mcp.tool(description="セッション詳細（メタデータ＋メッセージ数）。", annotations=_READ)
 def call_info(session_id: str, ctx: Context | None = None) -> dict[str, Any]:
     principal = _principal(ctx)
     try:
@@ -381,7 +393,8 @@ def call_info(session_id: str, ctx: Context | None = None) -> dict[str, Any]:
     description=(
         "通話の両方の発言を seq の順に読む。既読にしない。after_seq より後を limit 件（最大200）まで返し、"
         "続きがあれば more=true。会話が替わった時に、前の会話が送った内容も読むために使う。"
-    )
+    ),
+    annotations=_READ,
 )
 def call_history(session_id: str, after_seq: int = 0, limit: int = 50,
                  ctx: Context | None = None) -> dict[str, Any]:
@@ -408,7 +421,8 @@ def _history(principal: Principal, session_id: str, after_seq: int, limit: int) 
         "failed、unknown。同じ seq は最後の知らせで上書きする。call_info の local_delivery に出る。"
         "箱の配達役は、GrokBot宛ての local の発言を sendPrompt した結果を知らせる。state は submitted（受け付けた）、"
         "failed（届いていない）、unknown（届いたか分からないので再送しない）。claim_token が要る。call_info の grokbot_delivery に出る。"
-    )
+    ),
+    annotations=_WRITE,
 )
 def call_receipt(session_id: str, seq: int, state: str, detail: str | None = None,
                  conversation: str | None = None, claim_token: str | None = None,
@@ -466,7 +480,8 @@ def _receipt(principal: Principal, session_id: str, seq: int, state: str,
         "優先順は、箱の UNIX ソケット、CALL_BRIDGE_DIRECTORY_URL、"
         "箱の配達役が渡した新しい一覧、このホストの profile.json、最後に directory.json。"
         "query で部分一致。呼び出し可否フラグは無い。プロフィールの変更は次の呼び出しから反映される。"
-    )
+    ),
+    annotations=_READ,
 )
 def call_directory(query: str | None = None) -> dict[str, Any]:
     return search_directory(query)
