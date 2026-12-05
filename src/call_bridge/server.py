@@ -271,19 +271,38 @@ def _send(principal: Principal, session_id: str, from_party: str, message: str,
         return {"error": "rejected", "detail": str(e)}
 
 
+CALL_POLL_MAX_WAIT_SEC = 25
+
+
+def _clamp_wait(wait_sec: int) -> int:
+    return max(0, min(int(wait_sec), CALL_POLL_MAX_WAIT_SEC))
+
+
 @mcp.tool(
     description=(
         "自分宛の新着メッセージを取得。party は 'local' または 'member'。"
         "after_seq 以降の相手からのメッセージを返す（既定で delivered マーク）。"
+        "wait_sec（0〜25、既定0）を付けると、新着・通話終了・時間切れのどれかまで待ってから返す（時間切れは messages=[]）。"
     )
 )
-def call_poll(
+async def call_poll(
     session_id: str,
     party: Party,
     after_seq: int = 0,
+    wait_sec: int = 0,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
-    return _poll(_principal(ctx), session_id, party, after_seq)
+    principal = _principal(ctx)
+    deadline = asyncio.get_running_loop().time() + _clamp_wait(wait_sec)
+    while True:
+        peek = await asyncio.to_thread(_poll, principal, session_id, party, after_seq, True)
+        if "error" in peek or peek.get("messages") or peek.get("status") not in ("ringing", "open"):
+            break
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        await asyncio.sleep(1.0)
+    # wait_sec=0 は従来どおり、この1回だけ（既読マーク付き）。
+    return await asyncio.to_thread(_poll, principal, session_id, party, after_seq)
 
 
 def _poll(principal: Principal, session_id: str, party: str, after_seq: int,
