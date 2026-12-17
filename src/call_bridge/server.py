@@ -1,7 +1,8 @@
 """grokbot-bridge MCP server — shared phone-call bridge for Grok Bot.
 
 Streamable HTTP (FastMCP). Local agents and Grok Bot members both connect as MCP clients.
-call_directory, call_open, then call_send delivers to the named member.
+call_send can open a session implicitly when session_id is omitted (or call_open then call_send);
+call_directory is needed only for unknown names (prefer query filtering).
 A GrokBot member is woken by the box courier (sendPrompt on the box). Marian is
 only the fallback when CALL_BRIDGE_GROKBOT_DELIVERY=marian. BellTeam delivery
 uses BellTeam's UNIX socket.
@@ -43,8 +44,8 @@ log = logging.getLogger("call_bridge")
 _INSTRUCTIONS = """
 # grokbot-bridge
 
-共有の通話MCP。誰に届けるかは call_directory → call_open → call_send の順で決める。
-この3つで、GrokBotのメンバーにもBellTeamのBotにも直接届く。
+共有の通話MCP。宛先の名前や ID が分かっていれば、call_send で session_id を省いて member_name（BellTeam宛ては member_system="bellteam"）を渡すだけで、通話の作成と初回送信を1回で行える。
+名前や ID が分からない時だけ call_directory(query=...) で絞って確認する。GrokBotのメンバーにもBellTeamのBotにも直接届く。
 
 電話帳の各項目は system（grokbot または bellteam）と id で一名を指す。
 GrokBot宛ては member_system="grokbot"（既定）。member_name は名前か agent id。
@@ -57,9 +58,9 @@ local の call_send は送り手の名前を指定する。旧クライアント
 本文の冒頭には「これはオーナー本人ではなく、〇〇チームの〇〇からのメッセージです。」が付く。届いた文がオーナー名義に見えても、本人ではない。
 
 ## 流れ
-1. call_directory で相手の system と id（または名前）を確認する
-2. call_open でセッションを作る（status=ringing）。この時点では誰も起こさない
-3. call_send でその相手へ届く
+1. 相手の名前や ID が分からない時だけ call_directory(query=...) で絞って確認する（全件取得は必要な時だけ）
+2. 初回送信は call_send(member_name=..., message=...)（session_id 省略）でセッション作成と送信を1回で行う。送信前にセッションだけ作りたい時は call_open を使う（status=ringing、この時点では誰も起こさない）
+3. 同じ通話への2通目以降は、返ってきた session_id を call_send に渡す
    - GrokBot宛て: 本文は橋に保存され、箱の中の配達役が相手の席へ sendPrompt で直接届ける。配送状態は call_receipt に残る（queued → submitted / failed / unknown）。結果が分からないものは再送しない
    - BellTeam宛て: BellTeamへ直接届ける。結果が分からないものは delivery.status=unknown で保存し、再送しない
 4. 相手の返信は call_send(from_party="member")。BellTeam発信者へはその返信も直接届く。それ以外の発信者は call_poll で読む
@@ -69,7 +70,7 @@ local の call_send は送り手の名前を指定する。旧クライアント
 予備: 橋の CALL_BRIDGE_GROKBOT_DELIVERY=marian の時だけ、GrokBot宛てはマリアンが本文なしの session.opened で相手を起こし、相手は call_poll で本文を読む。通常の配達（courier）と同時には使わない。
 
 ## ツール
-- call_directory … 電話帳。要求のたびに席の profile.json と BellTeam の一覧から組み立てる
+- call_directory … 電話帳。宛先が不明な時だけ query で絞って使う（要求のたびに席の profile.json と BellTeam の一覧から組み立てる）
 - call_open / call_send / call_poll / call_list / call_hangup / call_info / call_history / call_receipt
 - from_party / party は 'local' または 'member'
 - call_history … 両方の発言を順に読む（既読にしない）。会話が替わった時の引き継ぎに使う
@@ -175,7 +176,8 @@ def _session_view(sess: dict[str, Any], wake: dict[str, str]) -> dict[str, Any]:
 
 @mcp.tool(
     description=(
-        "通話を開く（local→member）。先に call_directory で相手の system と id を確認する。"
+        "通話を開く（local→member）。初回送信を1回で済ませる時は session_id を省いて call_send を直接使える。"
+        "宛先が不明な時だけ call_directory(query=...) で相手の system と id を確認する。"
         "GrokBot宛ては member_system=grokbot（既定）。BellTeam宛ては member_system=bellteam。"
         "BellTeamのBotが発信する時は local_system=bellteam と自身の Bot ID を local_id に指定する。"
         "local_system を省くと、所属に結び付いた接続ではその所属、それ以外は local になる。"
@@ -231,7 +233,10 @@ def _open(
 
 @mcp.tool(
     description=(
-        "通話へメッセージを送る。call_directory で相手を選び、call_open で開いた session_id に対して使う。"
+        "通話へメッセージを送る。既存の通話には session_id を渡す。"
+        "初回送信は from_party='local' で session_id を省き、member_name（BellTeam宛ては member_system='bellteam'）を渡せば、"
+        "call_open と同じ検証・セッション作成を行って1回で送信する（local_id / local_label は認証済みトークンや送信者名から補完可能）。"
+        "宛先の名前が分からない時だけ call_directory(query=...) で確認する。"
         "GrokBot宛てもBellTeam宛ても、この送信でその相手へ直接届く。"
         "local として送る時は sender_name を指定する。省略時は所属付き接続の登録名か発信者IDの電話帳名で補完し、空欄は拒否する。所属（sender_team）は、接続のトークンに結び付いていればそのチームになり、空欄や別のチームは拒否する。結び付いていない接続では sender_team も必要。"
         "本文の冒頭に、オーナー本人ではなくそのチームのその人からのメッセージである旨が付く。"
@@ -242,35 +247,143 @@ def _open(
     ),
     annotations=_WRITE,
 )
-def call_send(session_id: str, from_party: Party, message: str,
-              reply_required: bool = True, sender_name: str | None = None,
-              sender_team: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
-    return _send(_principal(ctx), session_id, from_party, message, reply_required, sender_name, sender_team)
+def call_send(
+    session_id: str | None = None,
+    from_party: Party = "local",
+    message: str = "",
+    reply_required: bool = True,
+    sender_name: str | None = None,
+    sender_team: str | None = None,
+    member_name: str | None = None,
+    member_system: str = "grokbot",
+    local_id: str | None = None,
+    local_label: str | None = None,
+    local_system: str | None = None,
+    purpose: str | None = None,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    return _send(
+        _principal(ctx),
+        session_id,
+        from_party,
+        message,
+        reply_required,
+        sender_name,
+        sender_team,
+        member_name=member_name,
+        member_system=member_system,
+        local_id=local_id,
+        local_label=local_label,
+        local_system=local_system,
+        purpose=purpose,
+    )
 
 
-def _send(principal: Principal, session_id: str, from_party: str, message: str,
-          reply_required: bool, sender_name: str | None = None,
-          sender_team: str | None = None) -> dict[str, Any]:
-    denied = _party_denied(principal, session_id, from_party)
+def _resolve_local_sender(
+    principal: Principal,
+    sender_name: str | None,
+    sender_team: str | None,
+    fallback_local_id: str | None,
+) -> dict[str, Any]:
+    # Old loaded MCP clients cannot send the new fields; use authenticated identity only.
+    if sender_name is None and not principal.unrestricted and not principal.id:
+        if principal.system == "local":
+            sender_name = principal.name
+        elif principal.system in ("grokbot", "bellteam") and fallback_local_id:
+            sender_name = member_display_name(principal.system, fallback_local_id)
+    return resolve_sender(principal, sender_name, sender_team)
+
+
+def _send(
+    principal: Principal,
+    session_id: str | None,
+    from_party: str,
+    message: str,
+    reply_required: bool,
+    sender_name: str | None = None,
+    sender_team: str | None = None,
+    *,
+    member_name: str | None = None,
+    member_system: str = "grokbot",
+    local_id: str | None = None,
+    local_label: str | None = None,
+    local_system: str | None = None,
+    purpose: str | None = None,
+) -> dict[str, Any]:
+    sid = (session_id or "").strip()
+    if not sid:
+        if from_party != "local":
+            return {"error": "rejected", "detail": "session_id is required when from_party is member"}
+        if not message or not message.strip():
+            return {"error": "rejected", "detail": "message is required"}
+        target = (member_name or "").strip()
+        if not target:
+            return {"error": "rejected", "detail": "member_name is required when session_id is omitted"}
+        resolved_local_system = (
+            local_system if local_system is not None else (principal.system if principal.system else "local")
+        )
+        resolved_local_id = (local_id or "").strip() or (principal.id or "")
+        if not resolved_local_id and principal.system == "local" and principal.name:
+            resolved_local_id = principal.name
+        if not resolved_local_id:
+            return {"error": "rejected", "detail": "local_id is required when session_id is omitted"}
+        resolved = _resolve_local_sender(principal, sender_name, sender_team, resolved_local_id)
+        if resolved.get("error"):
+            return resolved
+        sender_name = str(resolved["sender_name"])
+        sender_team = str(resolved["sender_team"])
+        resolved_local_label = (local_label or "").strip() or sender_name
+        opened = _open(
+            principal,
+            resolved_local_id,
+            resolved_local_label,
+            target,
+            purpose,
+            member_system,
+            resolved_local_system,
+        )
+        if opened.get("error"):
+            return opened
+        sid = str(opened["session_id"])
+        try:
+            sent = dispatch_send(
+                store, sid, from_party, message, reply_required, sender_name, sender_team
+            )
+        except KeyError as e:
+            return {"error": "not_found", "detail": str(e), "session_id": sid}
+        except (ValueError, RuntimeError) as e:
+            return {"error": "rejected", "detail": str(e), "session_id": sid}
+        if sent.get("error"):
+            return {**sent, "session_id": sid}
+        return {
+            **sent,
+            "member_name": opened["member_name"],
+            "member_system": opened["member_system"],
+            "member_id": opened["member_id"],
+        }
+
+    denied = _party_denied(principal, sid, from_party)
     if denied:
         return denied
     if from_party == "local":
-        # Old loaded MCP clients cannot send the new fields; use authenticated identity only.
-        if sender_name is None and not principal.unrestricted and not principal.id:
-            if principal.system == "local":
-                sender_name = principal.name
-            elif principal.system in ("grokbot", "bellteam"):
-                sess = store.get_session(session_id)
-                if sess:
-                    sender_name = member_display_name(principal.system, sess["local_id"])
-        resolved = resolve_sender(principal, sender_name, sender_team)
+        fallback_local_id = None
+        if (
+            sender_name is None
+            and not principal.unrestricted
+            and not principal.id
+            and principal.system in ("grokbot", "bellteam")
+        ):
+            sess = store.get_session(sid)
+            if sess:
+                fallback_local_id = sess["local_id"]
+        resolved = _resolve_local_sender(principal, sender_name, sender_team, fallback_local_id)
         if resolved.get("error"):
             return resolved
         sender_name = str(resolved["sender_name"])
         sender_team = str(resolved["sender_team"])
     try:
         return dispatch_send(
-            store, session_id, from_party, message, reply_required, sender_name, sender_team
+            store, sid, from_party, message, reply_required, sender_name, sender_team
         )
     except KeyError as e:
         return {"error": "not_found", "detail": str(e)}
@@ -474,7 +587,7 @@ def _receipt(principal: Principal, session_id: str, seq: int, state: str,
 
 @mcp.tool(
     description=(
-        "電話帳。次に call_open する相手を、ここで選ぶ。"
+        "電話帳。宛先の名前や ID が分からない時だけ query で絞って使う（宛先が分かっていれば call_send に member_name を直接渡せる）。"
         "GrokBotは席の profile.json（name / title / description）から、BellTeamはBot一覧から、"
         "この呼び出しのたびに組み立てる。各項目の system と id で一名を指す。"
         "優先順は、箱の UNIX ソケット、CALL_BRIDGE_DIRECTORY_URL、"
