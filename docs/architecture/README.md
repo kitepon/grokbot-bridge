@@ -39,3 +39,21 @@ Only these three hints are set; `title` and `openWorldHint` stay unset. Pinned b
 `call_poll` is marked read-only: its only writes are the caller's own read marks
 (`delivered_to_*`, the local side's `local_seen_at`, and `ringing`→`open` on the member's first read).
 The local gateway (`local.py`, `grokbot-bridge-local`) serves its own separate tool list and is not annotated here.
+
+## call_send implicit open contract (B5)
+
+Entry port: `call_send(session_id=None, from_party="local", message="", reply_required=True, sender_name=None, sender_team=None, member_name=None, member_system="grokbot", local_id=None, local_label=None, local_system=None, purpose=None)` in `server.py`.
+
+Data flow and state transitions:
+- **Existing session (`session_id` provided and non-blank)**: unchanged path (`_party_denied` → `resolve_sender` for `local` → `dispatch_send`).
+- **Implicit open (`session_id` omitted or blank)**:
+  1. Reject `from_party != "local"`, blank `message`, or blank `member_name` (`error="rejected"`, no session created).
+  2. Resolve `local_system = local_system or principal.system or "local"` and `local_id = local_id or principal.id or (principal.name if principal.system == "local" else "")` (reject if empty).
+  3. Validate sender via `resolve_sender` (preserving legacy ID-less bound-token fallback via `principal.name` / `member_display_name`) **before** creating any session row so rejected/forbidden callers never leave orphan `ringing` rows.
+  4. Default `local_label` to the resolved `sender_name` when omitted.
+  5. Call `_open(principal, local_id, local_label, member_name, purpose, member_system, local_system)` — runs the exact same `member_system`/`local_system` validation, `check_open`, `resolve_bellteam_member` / `resolve_member_agent_id`, and `CallStore.open_session(...)` (`status="ringing"`). Any open error returns immediately with no session row created.
+  6. Call `dispatch_send(store, opened["session_id"], "local", message, reply_required, sender_name, sender_team)` — runs the exact same sender preface, `ringing`→`open` transition, `grokbot_outbox` / BellTeam delivery, and receipt contracts.
+  7. Return the `dispatch_send` result with `session_id` (plus `member_name`, `member_system`, `member_id` from the opened session; on delivery error, still include `session_id` of the opened session).
+- **State owner**: `CallStore` (`calls.db`) remains the sole owner of sessions, messages, outbox rows, and receipts.
+- **Guidance**: `_INSTRUCTIONS` and tool descriptions direct callers to call `call_send` directly with `member_name` (omitting `session_id`) when the recipient is known, and to call `call_directory(query=...)` only when the recipient name/id is unknown.
+- **Boundary**: `local.py` (`grokbot-bridge-local`) is unchanged (`call_open` continues to register local parent-delivery subscriptions).
