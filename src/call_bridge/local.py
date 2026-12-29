@@ -40,6 +40,13 @@ _POLL_SECONDS = 2.0
 _POLL_BACKOFF_MAX = 8
 # 倍数を1段上げるまでの、返信が無い（または失敗した）見回りの回数。
 _POLL_BACKOFF_STEP = 5
+# 最後に使って（送って・新しい返信を受けて）からこれだけ経った通話は、取りに行く間隔を広く空ける。開いたまま使われない通話は自分では終わらない。
+_DORMANT_AFTER_SECONDS = 86400.0
+_DORMANT_POLL_SECONDS = 300.0
+# 休んでいる見張りが、手元の控えだけを見直す間隔。この端末から送った時と、手放すよう頼まれた時に、ここで気付く。
+_DORMANT_SLICE_SECONDS = 5.0
+# unknown の通話の取得印を見に行く最初の間。見に行くたびに倍にし、_DORMANT_POLL_SECONDS で止める。
+_RECOVER_FIRST_SECONDS = 5.0
 # Consecutive polls without a readable token before the watcher gives up
 # (about 30 seconds, enough to delete and recreate auth.json by hand).
 _TOKEN_READ_ATTEMPTS = 15
@@ -288,6 +295,9 @@ class LocalStore:
             if "hold_seq" not in columns:
                 # 確かに届けられなかった返信の seq。これより新しい返信が来るまで、同じ返信を試し直さない。
                 db.execute("ALTER TABLE subscriptions ADD COLUMN hold_seq INTEGER")
+            add_used_at = "used_at" not in columns
+            if add_used_at:
+                db.execute("ALTER TABLE subscriptions ADD COLUMN used_at REAL")
             columns = {row[1] for row in db.execute("PRAGMA table_info(deliveries)")}
             if "confirmed" not in columns:
                 # 前からある行は確かめ済みとして扱う。キューへ入れた後の確かめは、新しい配送にだけ行う。
@@ -296,6 +306,9 @@ class LocalStore:
                 db.execute("ALTER TABLE deliveries ADD COLUMN channel_id TEXT")
             if "at" not in columns:
                 db.execute("ALTER TABLE deliveries ADD COLUMN at REAL")
+            if add_used_at:
+                db.execute("UPDATE subscriptions SET used_at = COALESCE((SELECT MAX(at) FROM deliveries "
+                           "WHERE deliveries.session_id = subscriptions.session_id), ?)", (time.time(),))
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -319,8 +332,14 @@ class LocalStore:
             raise ValueError(member_system)
         with self.connect() as db:
             db.execute("INSERT INTO subscriptions(session_id, thread_id, codex_home, member_name, delivery_mode, "
-                       "member_system, harness, cwd) VALUES(?,?,?,?,?,?,?,?)",
-                       (session_id, thread_id, str(home), member_name, delivery_mode, member_system, harness, cwd))
+                       "member_system, harness, cwd, used_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (session_id, thread_id, str(home), member_name, delivery_mode, member_system, harness, cwd,
+                        time.time()))
+
+    def used(self, session_id: str) -> None:
+        """通話を今使った。見張りは普段の間隔へ戻る。"""
+        with self.connect() as db:
+            db.execute("UPDATE subscriptions SET used_at = ? WHERE session_id = ?", (time.time(), session_id))
 
     def active(self) -> list[str]:
         with self.connect() as db:
@@ -405,6 +424,8 @@ class LocalStore:
                            "SELECT ?,?,?, 'sending',?, CASE WHEN delivery_mode='channel' THEN thread_id END "
                            "FROM subscriptions WHERE session_id=?",
                            (session_id, seq, delivery_id, time.time(), session_id))
+                # 初めて見た返信だけを「使った」と数える。保留した返信の試し直しでは数えない。
+                db.execute("UPDATE subscriptions SET used_at = ? WHERE session_id = ?", (time.time(), session_id))
                 return delivery_id, "new"
             if row["state"] == "failed":
                 # 確かに届けられなかった返信は、新しい返信が来た時にもう一度試せる。
@@ -557,8 +578,8 @@ class LocalStore:
         """新しい Codex の会話が、通話を自分へ付け替える。"""
         with self.connect() as db:
             db.execute("UPDATE subscriptions SET thread_id = ?, codex_home = ?, cwd = COALESCE(?, cwd), harness = 'codex', "
-                       "delivery_mode = 'queue', state = 'active', last_error = NULL, hold_seq = NULL "
-                       "WHERE session_id = ?", (thread_id, str(home), cwd, session_id))
+                       "delivery_mode = 'queue', state = 'active', last_error = NULL, hold_seq = NULL, used_at = ? "
+                       "WHERE session_id = ?", (thread_id, str(home), cwd, time.time(), session_id))
 
     def adopt_channel(self, session_id: str, channel_id: str, cwd: str | None, harness: str = "claude-code") -> None:
         """新しい会話（Claude Code・Cursor・Grok）が、通話を自分の受け口へ付け替える。"""
@@ -567,7 +588,8 @@ class LocalStore:
         with self.connect() as db:
             db.execute("UPDATE subscriptions SET thread_id = ?, codex_home = '.', cwd = COALESCE(?, cwd), "
                        "harness = ?, delivery_mode = 'channel', state = 'active', last_error = NULL, "
-                       "hold_seq = NULL WHERE session_id = ?", (channel_id, cwd, harness, session_id))
+                       "hold_seq = NULL, used_at = ? WHERE session_id = ?",
+                       (channel_id, cwd, harness, time.time(), session_id))
 
     def note_relaunch(self, source: str, target: str, state: str, detail: str | None) -> None:
         with self.connect() as db:
@@ -645,6 +667,8 @@ class Watchers:
         self.recheck_at: dict[str, float] = {}
         # 保留した返信を試し直す時刻（通話ごと）。受け取り係が起き直した時は、すぐ1回試す。
         self.hold_retry_at: dict[str, float] = {}
+        # unknown の通話の取得印を次に見に行く時刻と、その次までの間。見張りは見回りごとに終わるので、_finished では消さない。
+        self.recover_at: dict[str, tuple[float, float]] = {}
 
     def start(self, session_id: str, claimed: int | None = None) -> None:
         """claimed は、通話を開いた会話が先に取っておいた鍵。"""
@@ -716,11 +740,26 @@ class Watchers:
         unauthorized = False
         quiet = 0
 
-        def pause() -> float:
+        async def pause() -> None:
             nonlocal quiet
             quiet += 1
+            row = self.store.subscription(session_id)
+            if row["used_at"] is None:  # 前の版の process が、控えの列を足した後に開いた通話
+                self.store.used(session_id)
+            elif time.time() - row["used_at"] >= _DORMANT_AFTER_SECONDS:
+                deadline = time.monotonic() + _DORMANT_POLL_SECONDS * random.uniform(1.0, 1.5)
+                while (left := deadline - time.monotonic()) > 0:
+                    await asyncio.sleep(min(left, _DORMANT_SLICE_SECONDS))
+                    current = self.store.subscription(session_id)
+                    if current["used_at"] != row["used_at"]:
+                        quiet = 0
+                        return
+                    if current["state"] != row["state"]:
+                        return
+                return
             # 揺らぎ: 受け取り係の起動で全部の見張りが同時に動き出し、拍が揃ったまま一斉に当たる（110本の同時 poll で 403/502/503）。
-            return _POLL_SECONDS * min(_POLL_BACKOFF_MAX, 1 + quiet // _POLL_BACKOFF_STEP) * random.uniform(1.0, 1.5)
+            await asyncio.sleep(_POLL_SECONDS * min(_POLL_BACKOFF_MAX, 1 + quiet // _POLL_BACKOFF_STEP)
+                                * random.uniform(1.0, 1.5))
         async with httpx.AsyncClient(timeout=10) as client:
             while True:
                 # 結び付けは、同じ会話に付いたほかの通話の見張りが付け替える事がある。毎回読み直す。
@@ -728,6 +767,8 @@ class Watchers:
                 recoverable = (self.receiver and subscription["state"] == "unknown"
                                and subscription["delivery_mode"] == "channel"
                                and subscription["harness"] == "claude-code")
+                if not recoverable:
+                    self.recover_at.pop(session_id, None)
                 if (subscription["state"] != "active" and not recoverable
                         and not self.store.pending_receipts(session_id)):
                     return
@@ -788,13 +829,13 @@ class Watchers:
                         return
                     self.store.transport_error(session_id, f"BRIDGE_POLL_HTTP_{exc.response.status_code}")
                     log.warning("reply watch server error for %s: %s", session_id, exc)
-                    await asyncio.sleep(pause())
+                    await pause()
                     continue
                 except httpx.RequestError as exc:
                     self.store.transport_error(session_id, "BRIDGE_POLL_TRANSPORT")
                     log.warning("reply watch transport error for %s: type=%s elapsed=%.3f",
                                 session_id, type(exc).__name__, time.monotonic() - started)
-                    await asyncio.sleep(pause())
+                    await pause()
                     continue
                 except (DeliveryError, json.JSONDecodeError) as exc:
                     self.store.stop(session_id, "failed", str(exc))
@@ -834,7 +875,7 @@ class Watchers:
                             except DeliveryError as exc:
                                 log.warning("channel for %s was not closed: %s", session_id, exc)
                         return
-                await asyncio.sleep(pause())
+                await pause()
 
     async def _recover_emitted(self, subscription: dict[str, Any], report: "_Reporter") -> bool:
         session_id = subscription["session_id"]
@@ -881,6 +922,11 @@ class Watchers:
                 "WHERE s.session_id=deliveries.session_id AND s.seq=deliveries.seq) ORDER BY seq", (session_id,))]
         if not reservations:
             return False
+        # ここで待つと通話の鍵を握り続けるので、時刻が来るまでは取りに行かずに終わる。
+        due, gap = self.recover_at.get(session_id, (0.0, _RECOVER_FIRST_SECONDS))
+        if time.monotonic() < due:
+            return False
+        self.recover_at[session_id] = (time.monotonic() + gap, min(gap * 2, _DORMANT_POLL_SECONDS))
         after_seq = min(row["seq"] for row in reservations) - 1
         try:
             headers = _headers()
@@ -1688,6 +1734,11 @@ async def call_send(session_id: str, from_party: Literal["local", "member"], mes
                     reply_required: bool = True, sender_name: str | None = None,
                     sender_team: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
     extra = await _follow_speaker(session_id, ctx) if from_party == "local" else None
+    if from_party == "local":
+        try:
+            store.used(session_id)
+        except sqlite3.Error as exc:  # 控えに書けなくても、送る仕事は止めない
+            log.warning("call %s was not marked as used: %s", session_id, exc)
     arguments: dict[str, Any] = {
         "session_id": session_id, "from_party": from_party,
         "message": message, "reply_required": reply_required,
