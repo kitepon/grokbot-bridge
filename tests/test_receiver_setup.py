@@ -34,6 +34,7 @@ class ReceiverPlanTest(unittest.TestCase):
         self.assertEqual(file, Path(self.tmp.name) / "Library/LaunchAgents/dev.kitepon.call-bridge.receiver.plist")
         self.assertEqual(plan["ProgramArguments"], [sys.executable, "-m", "call_bridge.receiver"])
         self.assertEqual((plan["LimitLoadToSessionType"], plan["RunAtLoad"], plan["KeepAlive"]), ("Aqua", True, True))
+        self.assertEqual(plan["ProcessType"], "Interactive")  # anything lower is starved on a busy Mac
         self.assertEqual(plan["EnvironmentVariables"]["PATH"], "/opt/homebrew/bin:/usr/bin")
         self.assertEqual(plan["EnvironmentVariables"]["CALL_BRIDGE_STATE"], self.tmp.name)
 

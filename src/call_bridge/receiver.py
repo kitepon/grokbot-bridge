@@ -137,7 +137,8 @@ def launch_agent() -> tuple[Path, bytes]:
     log_file = str(state_root() / "receiver.log")
     return file, plistlib.dumps({
         "Label": LABEL, "ProgramArguments": _program(), "EnvironmentVariables": _environment(),
-        "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Background",
+        # Background は優先度4で動き、Mac が混むと受け取りが数分止まる（2026-12-30 に最長236秒）。省略しても20止まり。
+        "RunAtLoad": True, "KeepAlive": True, "ProcessType": "Interactive",
         # 画面のある session でだけ動かす。ssh の session では、会話を開く口が人の画面へ届かない。
         "LimitLoadToSessionType": "Aqua",
         "StandardOutPath": log_file, "StandardErrorPath": log_file,
