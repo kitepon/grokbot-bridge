@@ -423,6 +423,41 @@ class StoppedConversationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(r["seq"], r["state"]) for r in bridge.receipts], [(2, "submitted"), (2, "relaunched")])
         self.assertEqual(self.store.status(session_id)["deliveries"][0]["state"], "relaunched")
 
+    async def test_body_that_cannot_be_reread_leaves_the_reply_in_the_queue(self):
+        """BellTeam 本体の入れ替え中は 1 分ほど 503 が返る。取り消した後に読み直しが失敗すると、返信が消えていた。"""
+        session_id = self._call("thread-a", cwd=str(self.folder))
+        request = httpx.Request("GET", "http://bridge/history")
+        down = httpx.HTTPStatusError("503", request=request, response=httpx.Response(503, request=request))
+        order = []
+
+        async def body(*_a):
+            order.append("body")
+            if order.count("body") == 1:
+                raise down
+            return "返事"
+
+        async def withdraw(*_a):
+            order.append("withdraw")
+            return "withdrawn"
+
+        bridge = Bridge([{"seq": 2, "message": "返事"}], status="hungup")
+        await self._watch(session_id, bridge, codex_queued=AsyncMock(return_value=(True, _conversation("completed"))),
+                          codex_withdraw=withdraw, fetch_body=body)
+        self.assertEqual(order, ["body", "body", "withdraw"])
+        self.assertEqual(len(self.terminal.launched), 1)
+        self.assertEqual([(r["seq"], r["state"]) for r in bridge.receipts], [(2, "submitted"), (2, "relaunched")])
+
+    async def test_withdrawn_reply_is_held_when_another_watcher_is_starting_the_seat(self):
+        session_id = self._call("thread-a", cwd=str(self.folder))
+        queued = iter([(True, _conversation("completed"))])
+        bridge = Bridge([{"seq": 2, "message": "返事"}], status="hungup")
+        with patch.object(relaunch, "hand_over", AsyncMock(side_effect=DeliveryError("RELAUNCH_BUSY", "途中"))):
+            await self._watch(session_id, bridge, codex_withdraw=AsyncMock(return_value="withdrawn"),
+                              codex_queued=AsyncMock(side_effect=lambda *_a: next(queued, (False, _conversation("completed")))),
+                              fetch_body=AsyncMock(return_value="返事"))
+        self.assertEqual([(r["seq"], r["state"]) for r in bridge.receipts], [(2, "submitted"), (2, "failed")])
+        self.assertEqual(self.store.subscription(session_id)["after_seq"], 1)
+
     async def test_reply_in_a_running_conversation_is_left_to_its_queue(self):
         session_id = self._call("thread-a", cwd=str(self.folder))
         running = _conversation("running")
@@ -459,7 +494,7 @@ class StoppedConversationTest(unittest.IsolatedAsyncioTestCase):
         session_id = self._call("thread-a", cwd=str(self.folder))
         bridge = Bridge([{"seq": 2, "message": "返事"}], status="hungup")
         await self._watch(session_id, bridge, codex_queued=AsyncMock(return_value=(True, _conversation("completed"))),
-                          codex_withdraw=AsyncMock(return_value="stuck"))
+                          codex_withdraw=AsyncMock(return_value="stuck"), fetch_body=AsyncMock(return_value="返事"))
         self.assertEqual(self.terminal.launched, [])
         self.assertEqual(self.store.status(session_id)["state"], "unknown")
         self.assertEqual(bridge.receipts[-1]["state"], "unknown")
