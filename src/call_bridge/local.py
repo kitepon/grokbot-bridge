@@ -1226,6 +1226,14 @@ class Watchers:
                 if handoff.in_flight:
                     self._later(session_id)  # 続きを作っている途中。キューの文は Throughline が扱う
                     return
+                # 取り消した後で読み直しに失敗すると、返信がどこにも残らない。先に本文を読んでから取り消す。
+                try:
+                    body = await fetch_body(session_id, seq)
+                except (httpx.HTTPError, json.JSONDecodeError) as exc:
+                    log.warning("queued reply body for %s seq=%s was not reread: type=%s",
+                                session_id, seq, type(exc).__name__)
+                    self._later(session_id)
+                    return
                 withdrawn = await codex_withdraw(thread_id, home, delivery_id)
                 if withdrawn == "gone":  # 見ている間に番になった
                     self.store.confirm(session_id, seq)
@@ -1235,7 +1243,7 @@ class Watchers:
                     raise DeliveryError("CODEX_QUEUE_WITHDRAW_UNCONFIRMED", "キューからの取り消しを確かめられません",
                                         outcome_unknown=True)
                 taken_out = seq
-                text = reply_text(subscription, seq, await fetch_body(session_id, seq))
+                text = reply_text(subscription, seq, body)
                 if handoff.current:
                     self.store.follow(thread_id, handoff.current)
                     await submit_reply(handoff.current, home, delivery_id, text)
@@ -1253,7 +1261,7 @@ class Watchers:
                 await report(seq, "relaunched", reason, f"hosted:{seat}")
                 return
         except DeliveryError as exc:
-            if exc.code == "RELAUNCH_BUSY":
+            if exc.code == "RELAUNCH_BUSY" and taken_out != seq:
                 return
             log.error("queued reply for %s seq=%s could not be confirmed: %s", session_id, seq, exc)
             if exc.outcome_unknown:
